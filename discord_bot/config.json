@@ -1,0 +1,10 @@
+{
+    "token": "TOKEN",
+    "prefix": "!",
+    "logs": "logs",
+    "greeting": {
+        "channel": "channel"
+    },
+    "owner_id": "owner",
+    "gemini_key": "gemini"
+}

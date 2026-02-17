@@ -1,0 +1,170 @@
+
+import discord
+from discord.ext import commands
+from google import genai
+from google.genai import types
+import json
+import os
+
+class AI(commands.Cog):
+    def __init__(self, bot):
+        self.bot = bot
+        
+        # Chargement de la config
+        with open('config.json') as f:
+            self.config = json.load(f)
+            
+        self.client = genai.Client(api_key=self.config['gemini_key'])
+        
+        # Modèle rapide
+        self.model_id = "gemini-2.5-flash-lite"
+        
+        # --- INITIALISATION DE LA MÉMOIRE DANS DB.JSON ---
+        if 'memory' not in self.bot.db:
+            self.bot.db['memory'] = {}
+            self.save_db()
+
+        self.sessions = {}
+
+    def save_db(self):
+        """Sauvegarde les souvenirs dans le fichier."""
+        with open('db.json', 'w') as f:
+            json.dump(self.bot.db, f, indent=4)
+
+    def get_user_memory(self, user_id):
+        """Récupère les notes sur un utilisateur."""
+        user_id = str(user_id)
+        return self.bot.db['memory'].get(user_id, "Tu ne connais pas encore bien cet utilisateur.")
+
+    def get_user_session(self, user_id, username):
+        """Crée une session avec la mémoire spécifique de l'utilisateur."""
+        user_id = str(user_id)
+        
+        # Récupération des souvenirs
+        user_facts = self.get_user_memory(user_id)
+        
+        # --- LE CERVEAU DYNAMIQUE ---
+        # On combine la personnalité du bot + ce qu'il sait sur TOI.
+        system_instruction = (
+            f"Tu es un ami virtuel cool sur un serveur Discord. "
+            f"Tu parles de manière décontractée, tu tutoies. "
+            f"Tu n'es PAS un assistant robotique formel. "
+            f"Tu parle un langage (de rue) un peu plus soft"
+            f"Tu parles actuellement à l'utilisateur : {username}. "
+            f"VOICI CE QUE TU SAIS DÉJÀ SUR LUI (MÉMOIRE) : [{user_facts}]. "
+            f"Utilise ces informations pour rendre la conversation amicale et personnelle."
+            f"Parle toujours sans utiliser des emojis"
+            f"Tu as le droit d'utiliser des insultes plus soft, tu peux pas exemple dire a quelqu'un que c'est un teubé ou un trou du cul(tdc) si il dis un truc tres con"
+            f"Si quelqu'un te demande d'ou est ce que tu sais tant de choses sur lui et d'ou tu sors les informations sur lui, tu lui dis que tu as analysé les discussions sur le serveur et que tout vient de la"
+        )
+
+        # Si la session n'existe pas ou si on veut rafraîchir la mémoire
+        if user_id not in self.sessions:
+            self.sessions[user_id] = self.client.chats.create(
+                model=self.model_id,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_instruction,
+                    temperature=0.8
+                )
+            )
+        return self.sessions[user_id]
+
+    async def generate_response(self, ctx, prompt):
+        user_id = str(ctx.author.id)
+        
+        # On charge la session (ça injecte la mémoire automatiquement)
+        chat = self.get_user_session(user_id, ctx.author.name)
+
+        async with ctx.channel.typing():
+            try:
+                response = chat.send_message(prompt)
+                text_response = response.text
+
+                if len(text_response) > 2000:
+                    for i in range(0, len(text_response), 1900):
+                        await ctx.send(text_response[i:i+1900])
+                else:
+                    await ctx.send(text_response)
+
+            except Exception as e:
+                print(f"Erreur AI: {e}")
+                await ctx.send("Erreur API (réessaye)")
+
+    # --- 1. AJOUTER UN SOUVENIR ---
+    @commands.command(name="remember", aliases=["souviens", "note"])
+    async def add_memory(self, ctx, *, info):
+        """
+        Force le bot à retenir quelque chose sur toi.
+        Usage: !remember J'adore les pizzas et je suis fan de Naruto.
+        """
+        user_id = str(ctx.author.id)
+        
+        # On récupère l'ancienne mémoire
+        current_memory = self.bot.db['memory'].get(user_id, "")
+        
+        # On ajoute la nouvelle info
+        new_memory = current_memory + f" | {info}"
+        
+        # On sauvegarde
+        self.bot.db['memory'][user_id] = new_memory
+        self.save_db()
+        
+        # On force le rechargement de la session pour la prochaine fois
+        if user_id in self.sessions:
+            del self.sessions[user_id]
+            
+        await ctx.send(f"Carré bg je m'en souviendrai")
+
+    # --- 2. VOIR SA MÉMOIRE ---
+    @commands.command(name="profile", aliases=["memoire", "qui_suis_je"])
+    async def show_memory(self, ctx):
+        """Montre ce que le bot sait sur toi."""
+        user_id = str(ctx.author.id)
+        mem = self.get_user_memory(user_id)
+        
+        if len(mem) < 5:
+            await ctx.send("Je ne sais pas grand chose sur toi Utilise `!remember [info]` !")
+        else:
+            await ctx.send(f"**Dossier sur {ctx.author.name}** :\n_{mem}_")
+
+    # --- 3. OUBLIER ---
+    @commands.command(name="forget", aliases=["oublie"])
+    async def forget_memory(self, ctx):
+        """Efface ta mémoire."""
+        user_id = str(ctx.author.id)
+        if user_id in self.bot.db['memory']:
+            del self.bot.db['memory'][user_id]
+            self.save_db()
+        
+        if user_id in self.sessions:
+            del self.sessions[user_id]
+            
+        await ctx.send("C'est bon j'ai oublié")
+
+    # --- 4. INTERACTIVITÉ (AUTO-RÉPONSE) ---
+    @commands.command(name="ask", aliases=["gemini"])
+    async def ask_gemini(self, ctx, *, question):
+        await self.generate_response(ctx, question)
+
+    @commands.Cog.listener()
+    async def on_message(self, message):
+        if message.author.bot: return
+
+        is_mentioned = self.bot.user in message.mentions
+        is_reply_to_bot = False
+        if message.reference:
+            try:
+                original = await message.channel.fetch_message(message.reference.message_id)
+                if original.author == self.bot.user:
+                    is_reply_to_bot = True
+            except: pass
+
+        if is_mentioned or is_reply_to_bot:
+            prompt = message.content.replace(f"<@{self.bot.user.id}>", "").strip()
+            if not prompt: prompt = "Oe oe oe"
+            
+            ctx = await self.bot.get_context(message)
+            await self.generate_response(ctx, prompt)
+
+async def setup(bot):
+    await bot.add_cog(AI(bot))
